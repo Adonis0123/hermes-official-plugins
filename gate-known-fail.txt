@@ -1,0 +1,7 @@
+# Upstream plugin tests that need a newer Hermes core than the pinned one (v0.23.6). One node id per line,
+# then the reason. The upgrade gate passes each as --deselect (a bare file as --ignore); remove a line once the core has what it needs.
+tests/test_approval_shared_burst.py  needs tools.approval_gateway_wait (newer core)
+tests/test_feishu_approval_shared_paths.py::test_feishu_card_click_honours_approvers  needs tools.approval_gateway_wait
+tests/test_feishu_approval_shared_paths.py::test_a_non_admin_answers_a_feishu_card_only_where_they_could_type_the_command  needs tools.approval_gateway_wait
+tests/test_feishu_approval_shared_paths.py::test_feishu_full_command_with_a_refused_chunk_leaves_the_card_deny_only  needs tools.approval_gateway_wait
+tests/test_feishu_profile_scope_hops.py::test_drive_comment_agent_turn_binds_the_unscoped_launch_profile  newer core's drive-comment profile routing
