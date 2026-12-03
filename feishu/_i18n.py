@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _MESSAGES: dict[str, dict[str, str]] = {
     'en': {
         'gateway.notify.plain_fallback_prefix': '(Response formatting failed, plain text:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Got it, working on it…',
         'platform.feishu.approval.action_always': 'Always',
         'platform.feishu.approval.action_session': 'Session',
         'platform.feishu.approval.resolved_always': 'Approved permanently',
@@ -58,6 +59,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'af': {
         'gateway.notify.plain_fallback_prefix': '(Antwoordformatering het misluk, gewone teks:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Ontvang, besig om te verwerk…',
         'platform.feishu.approval.action_always': 'Altyd',
         'platform.feishu.approval.action_session': 'Sessie',
         'platform.feishu.approval.resolved_always': 'Permanent goedgekeur',
@@ -98,6 +100,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'ar': {
         'gateway.notify.plain_fallback_prefix': '(فشل تنسيق الرد، نص عادي:)\n\n{content}',
+        'platform.feishu.card_action.received': 'تم الاستلام، جارٍ المعالجة…',
         'platform.feishu.approval.action_always': 'دائمًا',
         'platform.feishu.approval.action_session': 'الجلسة',
         'platform.feishu.approval.resolved_always': 'تمت الموافقة بشكل دائم',
@@ -138,6 +141,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'de': {
         'gateway.notify.plain_fallback_prefix': '(Formatierung der Antwort fehlgeschlagen, Klartext:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Erhalten, wird bearbeitet…',
         'platform.feishu.approval.action_always': 'Dauerhaft',
         'platform.feishu.approval.action_session': 'Sitzung',
         'platform.feishu.approval.resolved_always': 'Dauerhaft genehmigt',
@@ -178,6 +182,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'es': {
         'gateway.notify.plain_fallback_prefix': '(Falló el formato de la respuesta, texto sin formato:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Recibido, procesando…',
         'platform.feishu.approval.action_always': 'Siempre',
         'platform.feishu.approval.action_session': 'Sesión',
         'platform.feishu.approval.resolved_always': 'Aprobado permanentemente',
@@ -218,6 +223,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'fr': {
         'gateway.notify.plain_fallback_prefix': '(Response formatting failed, plain text:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Reçu, traitement en cours…',
         'platform.feishu.approval.action_always': 'Toujours',
         'platform.feishu.approval.action_session': 'Session',
         'platform.feishu.approval.resolved_always': 'Approuvé définitivement',
@@ -258,6 +264,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'ga': {
         'gateway.notify.plain_fallback_prefix': '(Theip ar fhormáidiú an fhreagra, gnáth-théacs:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Faighte, á phróiseáil…',
         'platform.feishu.approval.action_always': 'I gcónaí',
         'platform.feishu.approval.action_session': 'Seisiún',
         'platform.feishu.approval.resolved_always': 'Ceadaithe go buan',
@@ -298,6 +305,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'hu': {
         'gateway.notify.plain_fallback_prefix': '(A válasz formázása nem sikerült, egyszerű szöveg:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Megkaptam, feldolgozás alatt…',
         'platform.feishu.approval.action_always': 'Mindig',
         'platform.feishu.approval.action_session': 'Munkamenet',
         'platform.feishu.approval.resolved_always': 'Véglegesen jóváhagyva',
@@ -338,6 +346,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'it': {
         'gateway.notify.plain_fallback_prefix': '(Formattazione della risposta non riuscita, testo semplice:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Ricevuto, elaborazione in corso…',
         'platform.feishu.approval.action_always': 'Sempre',
         'platform.feishu.approval.action_session': 'Sessione',
         'platform.feishu.approval.resolved_always': 'Approvato in modo permanente',
@@ -378,6 +387,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'ja': {
         'gateway.notify.plain_fallback_prefix': '(応答の書式設定に失敗したため、プレーンテキストで表示します:)\n\n{content}',
+        'platform.feishu.card_action.received': '受け付けました。処理中…',
         'platform.feishu.approval.action_always': '常に',
         'platform.feishu.approval.action_session': 'セッション中',
         'platform.feishu.approval.resolved_always': '永続的に承認',
@@ -418,6 +428,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'ko': {
         'gateway.notify.plain_fallback_prefix': '(응답 서식 지정에 실패해 일반 텍스트로 표시해요:)\n\n{content}',
+        'platform.feishu.card_action.received': '접수했습니다. 처리 중…',
         'platform.feishu.approval.action_always': '항상',
         'platform.feishu.approval.action_session': '세션',
         'platform.feishu.approval.resolved_always': '영구 승인됨',
@@ -458,6 +469,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'pt': {
         'gateway.notify.plain_fallback_prefix': '(Falha na formatação da resposta, texto simples:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Recebido, processando…',
         'platform.feishu.approval.action_always': 'Sempre',
         'platform.feishu.approval.action_session': 'Sessão',
         'platform.feishu.approval.resolved_always': 'Aprovado permanentemente',
@@ -498,6 +510,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'ru': {
         'gateway.notify.plain_fallback_prefix': '(Форматирование ответа не удалось, обычный текст:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Получено, обрабатывается…',
         'platform.feishu.approval.action_always': 'Всегда',
         'platform.feishu.approval.action_session': 'На сеанс',
         'platform.feishu.approval.resolved_always': 'Одобрено навсегда',
@@ -538,6 +551,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'tr': {
         'gateway.notify.plain_fallback_prefix': '(Yanıt biçimlendirilemedi, düz metin:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Alındı, işleniyor…',
         'platform.feishu.approval.action_always': 'Her zaman',
         'platform.feishu.approval.action_session': 'Oturum',
         'platform.feishu.approval.resolved_always': 'Kalıcı olarak onaylandı',
@@ -578,6 +592,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'uk': {
         'gateway.notify.plain_fallback_prefix': '(Не вдалося відформатувати відповідь, звичайний текст:)\n\n{content}',
+        'platform.feishu.card_action.received': 'Отримано, обробляється…',
         'platform.feishu.approval.action_always': 'Завжди',
         'platform.feishu.approval.action_session': 'На сеанс',
         'platform.feishu.approval.resolved_always': 'Схвалено назавжди',
@@ -618,6 +633,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'zh-hant': {
         'gateway.notify.plain_fallback_prefix': '（回應格式化失敗，以純文字顯示：）\n\n{content}',
+        'platform.feishu.card_action.received': '已收到，處理中…',
         'platform.feishu.approval.action_always': '永久',
         'platform.feishu.approval.action_session': '本次工作階段',
         'platform.feishu.approval.resolved_always': '已永久批准',
@@ -658,6 +674,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     'zh': {
         'gateway.notify.plain_fallback_prefix': '（响应格式化失败，以下为纯文本：）\n\n{content}',
+        'platform.feishu.card_action.received': '已收到，处理中…',
         'platform.feishu.approval.action_always': '始终',
         'platform.feishu.approval.action_session': '本会话',
         'platform.feishu.approval.resolved_always': '已永久批准',

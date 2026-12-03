@@ -58,6 +58,18 @@ class FeishuSyntheticEventsMixin:
         reaction_type_obj = getattr(event, "reaction_type", None)
         emoji_type = str(getattr(reaction_type_obj, "emoji_type", "") or "UNKNOWN")
         action = "added" if "created" in event_type else "removed"
+        # Owner overlay (patch 2): reactions are off unless route_inbound_reactions is on, and plain
+        # acknowledgement emojis never become a turn.
+        from .adapter import _FEISHU_SILENT_REACTION_EMOJIS
+        if not getattr(self, "_route_inbound_reactions", False):
+            logger.info(
+                "[Feishu] Ignoring inbound reaction %s:%s on message %s (route_inbound_reactions=false)",
+                action, emoji_type, message_id,
+            )
+            return
+        if emoji_type in _FEISHU_SILENT_REACTION_EMOJIS:
+            logger.info("[Feishu] Ignoring silent reaction %s:%s on message %s", action, emoji_type, message_id)
+            return
         synthetic_text = f"reaction:{action}:{emoji_type}"
 
         # Reactions become agent turns, so they must clear the same admission gate as text
@@ -78,8 +90,18 @@ class FeishuSyntheticEventsMixin:
             event_chat_type=chat_type_raw, raw_message=data, message_id=message_id,
         )
 
+    @staticmethod
+    def _has_card_plugin_command() -> bool:
+        """Return True when a plugin registered the ``/card`` slash command."""
+        try:
+            from hermes_cli.plugins import get_plugin_command_handler
+            return get_plugin_command_handler("card") is not None
+        except Exception:
+            return False
+
     async def _handle_card_action_event(self, data: Any) -> None:
-        """Route Feishu interactive card button clicks as synthetic TEXT events."""
+        """Route Feishu interactive card clicks: ``/card`` command when a plugin owns ``card``
+        (overlay patch 8 fast lane), otherwise upstream's ``card_button:`` synthetic TEXT event."""
         event = getattr(data, "event", None)
         token = str(getattr(event, "token", "") or "")
         if token and self._is_card_action_duplicate(token):
@@ -96,20 +118,35 @@ class FeishuSyntheticEventsMixin:
         action_tag = str(getattr(action, "tag", "") or "button")
         action_value = getattr(action, "value", {}) or {}
         form_value = getattr(action, "form_value", {}) or {}
-        # Must NOT start with "/": a leading slash makes gateway.run treat the click as an
-        # unrecognized slash command instead of handing it to the agent.
-        parts = [f"card_button:{action_tag}"]
-        if action_value:
-            try:
-                parts.append(f"value={json.dumps(action_value, ensure_ascii=False)}")
-            except (TypeError, ValueError):  # non-JSON value: route the bare tag
-                logger.debug("[Feishu] Card action value is not JSON-serializable", exc_info=True)
-        if form_value:
-            try:
-                parts.append(f"form_value={json.dumps(form_value, ensure_ascii=False)}")
-            except (TypeError, ValueError):
-                logger.debug("[Feishu] Card action form_value is not JSON-serializable", exc_info=True)
-        synthetic_text = " ".join(parts)
+        has_card_plugin = self._has_card_plugin_command()
+        if has_card_plugin:
+            synthetic_text = f"/card {action_tag}"
+            if action_value:
+                try:
+                    synthetic_text += f" {json.dumps(action_value, ensure_ascii=False)}"
+                except (TypeError, ValueError):  # non-JSON value: route the bare tag
+                    logger.debug("[Feishu] Card action value is not JSON-serializable", exc_info=True)
+            message_type = MessageType.COMMAND
+            message_id = token or str(uuid.uuid4())
+        else:
+            # Must NOT start with "/": a leading slash makes gateway.run treat the click as an
+            # unrecognized slash command instead of handing it to the agent.
+            parts = [f"card_button:{action_tag}"]
+            if action_value:
+                try:
+                    parts.append(f"value={json.dumps(action_value, ensure_ascii=False)}")
+                except (TypeError, ValueError):  # non-JSON value: route the bare tag
+                    logger.debug("[Feishu] Card action value is not JSON-serializable", exc_info=True)
+            if form_value:
+                try:
+                    parts.append(f"form_value={json.dumps(form_value, ensure_ascii=False)}")
+                except (TypeError, ValueError):
+                    logger.debug("[Feishu] Card action form_value is not JSON-serializable", exc_info=True)
+            synthetic_text = " ".join(parts)
+            message_type = MessageType.TEXT
+            # "" on purpose: `token` is a callback token, not an open_message_id;
+            # passing it made every reply fail with 99992354.
+            message_id = ""
         # Keep every operator id tier: allowlists may name the tenant user_id or union_id.
         sender_id = SimpleNamespace(
             open_id=open_id,
@@ -124,11 +161,9 @@ class FeishuSyntheticEventsMixin:
             return
         logger.info("[Feishu] Routing card action %r from %s in %s as synthetic event", action_tag, open_id, chat_id)
         await self._dispatch_synthetic_event(
-            text=synthetic_text, message_type=MessageType.TEXT, chat_id=chat_id,
+            text=synthetic_text, message_type=message_type, chat_id=chat_id,
             sender_id=sender_id, event_chat_type=chat_type,
-            # "" on purpose: `token` is a callback token, not an open_message_id;
-            # passing it made every reply fail with 99992354.
-            raw_message=data, message_id="",
+            raw_message=data, message_id=message_id, card_click=has_card_plugin,
         )
 
     async def _synthetic_chat_type(self, chat_id: str) -> str:
@@ -141,10 +176,13 @@ class FeishuSyntheticEventsMixin:
 
     async def _dispatch_synthetic_event(
         self, *, text: str, message_type: MessageType, chat_id: str, sender_id: Any, event_chat_type: str,
-        raw_message: Any, message_id: str,
+        raw_message: Any, message_id: str, card_click: bool = False,
     ) -> None:
-        """Wrap a reaction/card click as a MessageEvent and run it through the guarded pipeline."""
-        sender_profile = await self._resolve_sender_profile(sender_id)
+        """Wrap an admitted reaction/card click as a MessageEvent and run it through the guarded
+        pipeline; a card click whose command a plugin registered takes the adapter's
+        ``_dispatch_card_plugin_command`` instead (never queued behind the chat's turn)."""
+        # chat_id: the overlay names the sender from the chat members API (patch 2).
+        sender_profile = await self._resolve_sender_profile(sender_id, chat_id=chat_id)
         chat_info = await self.get_chat_info(chat_id)
         source = self.build_source(
             chat_id=chat_id,
@@ -160,6 +198,8 @@ class FeishuSyntheticEventsMixin:
             message_id=message_id, channel_prompt=self._resolve_channel_prompt(chat_id),
             timestamp=datetime.now(),
         )
+        if card_click and await self._dispatch_card_plugin_command(synthetic_event):
+            return
         await self._handle_message_with_guards(synthetic_event)
 
     def _admit_synthetic(self, user_id_obj: Any, *, chat_id: str, chat_type: str) -> Optional[RejectReason]:

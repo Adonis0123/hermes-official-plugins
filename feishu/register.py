@@ -107,3 +107,11 @@ def register(ctx) -> None:
     ctx.register_platform(**platform_kwargs())
     register_doc_tools(ctx)
     register_drive_tools(ctx)
+    # owner overlay: `hermes feishu send` (classic post, threadable om_ id); a context without
+    # CLI commands (the tool-only registries) skips it.
+    register_cli_command = getattr(ctx, "register_cli_command", None)
+    if register_cli_command is not None:
+        from . import cli as _cli
+        register_cli_command(
+            name="feishu", help="Feishu owner tools (classic-message send)",
+            setup_fn=_cli.register_cli, handler_fn=_cli.dispatch)
