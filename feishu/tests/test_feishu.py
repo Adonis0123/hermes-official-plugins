@@ -920,7 +920,7 @@ class TestAdapterBehavior(unittest.TestCase):
 
         adapter = FeishuAdapter(PlatformConfig())
         adapter._dispatch_inbound_event = AsyncMock()
-        # Sender name now comes from the contact API; mock it to return a known value.
+        # Sender name comes from the chat member list; mock it to return a known value.
         adapter._resolve_sender_name_from_api = AsyncMock(return_value="张三")
         adapter.get_chat_info = AsyncMock(
             return_value={"chat_id": "oc_chat", "name": "Feishu DM", "type": "dm"}
@@ -959,6 +959,54 @@ class TestAdapterBehavior(unittest.TestCase):
         self.assertEqual(event.source.chat_name, "Feishu DM")
         # Reply anchors / slash-command thread checks read source.message_id, not event.message_id.
         self.assertEqual(event.source.message_id, "om_text")
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_sender_name_override_replaces_profile_name_without_api_call(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig(extra={"sender_name_overrides": {"ou_owner": "  adonis  ", "ou_blank": "  "}}))
+        adapter._resolve_sender_name_from_api = AsyncMock(return_value="黄志华")
+        sender_id = SimpleNamespace(open_id="ou_owner", user_id="u_owner", union_id="on_owner")
+
+        profile = asyncio.run(adapter._resolve_sender_profile(sender_id, chat_id="oc_chat"))
+
+        self.assertEqual(profile, {"user_id": "u_owner", "user_name": "adonis", "user_id_alt": "on_owner"})
+        adapter._resolve_sender_name_from_api.assert_not_awaited()
+        self.assertNotIn("ou_blank", adapter._sender_name_overrides)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_sender_name_override_miss_falls_back_to_api_name(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig(extra={"sender_name_overrides": {"ou_owner": "adonis", "ou_blank": ""}}))
+        adapter._resolve_sender_name_from_api = AsyncMock(return_value="张三")
+
+        for open_id in ("ou_other", "ou_blank"):
+            profile = asyncio.run(
+                adapter._resolve_sender_profile(SimpleNamespace(open_id=open_id, user_id=None, union_id=None), chat_id="oc_chat")
+            )
+            self.assertEqual(profile["user_name"], "张三")
+            self.assertEqual(profile["user_id"], open_id)
+        self.assertEqual(adapter._resolve_sender_name_from_api.await_count, 2)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_sender_name_overrides_default_empty_when_unconfigured(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        self.assertEqual(FeishuAdapter._load_settings({}).sender_name_overrides, {})
+        self.assertEqual(FeishuAdapter._load_settings({"sender_name_overrides": "bad"}).sender_name_overrides, {})
+        adapter = FeishuAdapter(PlatformConfig())
+        adapter._resolve_sender_name_from_api = AsyncMock(return_value="张三")
+
+        profile = asyncio.run(
+            adapter._resolve_sender_profile(SimpleNamespace(open_id="ou_owner", user_id=None, union_id=None))
+        )
+
+        self.assertEqual(profile["user_name"], "张三")
+        adapter._resolve_sender_name_from_api.assert_awaited_once_with("ou_owner", chat_id="", is_bot=False)
 
     @_clean_env(HERMES_FEISHU_TEXT_BATCH_MAX_MESSAGES="2")
     def test_text_batch_flushes_when_message_count_limit_is_hit(self):
@@ -1707,6 +1755,7 @@ class TestGroupMentionAtAll(unittest.TestCase):
     """Tests for @_all (Feishu @everyone) group mention routing."""
 
     @_clean_env(FEISHU_GROUP_POLICY="allowlist", FEISHU_ALLOWED_USERS="ou_allowed")
+    @unittest.skip("owner overlay: @_all is not a bot mention; see test_feishu_overlay_contracts.py::test_at_all_still_requires_policy_gate")
     def test_at_all_still_requires_policy_gate(self):
         """@_all bypasses mention gating but NOT the allowlist policy."""
         from gateway.config import PlatformConfig
@@ -2159,6 +2208,7 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
         self.assertNotIn("[Mentioned:", event.text)
         self.assertTrue(event.text.startswith("/model"))
 
+    @unittest.skip("owner overlay: a group reply joins its topic root; see test_feishu_overlay_contracts.py::test_reply_to_ignores_root_id")
     def test_regular_reply_root_id_does_not_become_thread_id(self):
         adapter = self._build_adapter()
         adapter._fetch_message_text = AsyncMock(return_value="parent text")
@@ -2190,6 +2240,7 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
         self.assertEqual(event.reply_to_message_id, "om_root")
         self.assertEqual(event.reply_to_text, "parent text")
 
+    @unittest.skip("owner overlay: a topic is keyed by its om_ root; see test_feishu_overlay_contracts.py::test_group_prefers_root_id_over_thread_id")
     def test_explicit_thread_id_is_preserved(self):
         adapter = self._build_adapter()
         message = SimpleNamespace(
@@ -2398,16 +2449,13 @@ def fake_lark_requests(monkeypatch):
 
     import feishu_plugin.adapter as feishu_mod
 
-    for parent in ("lark_oapi", "lark_oapi.api", "lark_oapi.api.im", "lark_oapi.api.contact"):
+    for parent in ("lark_oapi", "lark_oapi.api", "lark_oapi.api.im"):
         if parent not in sys.modules:
             monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
     im_v1 = types.ModuleType("lark_oapi.api.im.v1")
     for name in ("CreateMessageReactionRequest", "CreateMessageReactionRequestBody", "DeleteMessageReactionRequest"):
         setattr(im_v1, name, _FakeSdkRequestType)
-    contact_v3 = types.ModuleType("lark_oapi.api.contact.v3")
-    contact_v3.GetUserRequest = _FakeSdkRequestType
     monkeypatch.setitem(sys.modules, "lark_oapi.api.im.v1", im_v1)
-    monkeypatch.setitem(sys.modules, "lark_oapi.api.contact.v3", contact_v3)
     monkeypatch.setattr(
         feishu_mod, "_tenant_get_request",
         lambda uri, *, queries=None: SimpleNamespace(uri=uri, queries=queries),
@@ -2470,22 +2518,51 @@ def test_bot_sender_name_is_fetched_via_basic_batch_and_cached(fake_lark_request
     assert requests[0].queries == [("bot_ids", "ou_peer")]
 
 
-def test_human_sender_name_is_fetched_from_contact_api_and_cached(fake_lark_requests):
+def test_human_sender_name_is_fetched_from_chat_members_and_cached(fake_lark_requests):
+    """People resolve via the chat's member list (no contact scope needed); all pages are read
+    once and every member is cached, so the next sender in the same chat is free."""
     adapter = _plain_feishu_adapter()
-    lookups = []
+    requests = []
+    pages = {
+        "": {"items": [{"member_id": "ou_alice", "name": "Alice"}], "has_more": True, "page_token": "p2"},
+        "p2": {"items": [{"member_id": "ou_bob", "name": "Bob"}], "has_more": False, "page_token": ""},
+    }
 
-    def _get(request):
-        lookups.append(request)
-        user = SimpleNamespace(name="Bob", display_name=None, nickname=None, en_name=None)
-        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(user=user))
+    def _request(req):
+        requests.append(req)
+        token = dict(req.queries).get("page_token", "")
+        return SimpleNamespace(raw=SimpleNamespace(content=json.dumps({"code": 0, "data": pages[token]}).encode()))
 
-    adapter._client = SimpleNamespace(contact=SimpleNamespace(v3=SimpleNamespace(user=SimpleNamespace(get=_get))))
+    adapter._client = SimpleNamespace(request=_request)
 
-    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_bob")) == "Bob"
-    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_bob")) == "Bob"
+    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_bob", chat_id="oc_chat")) == "Bob"
+    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_alice", chat_id="oc_chat")) == "Alice"
 
-    assert len(lookups) == 1, "second lookup must hit the cache"
-    assert (lookups[0].user_id, lookups[0].user_id_type) == ("ou_bob", "open_id")
+    assert len(requests) == 2, "two pages, then everything comes from the cache"
+    assert {r.uri for r in requests} == {"/open-apis/im/v1/chats/oc_chat/members"}
+    assert ("member_id_type", "open_id") in requests[0].queries
+
+
+def test_human_sender_outside_member_list_is_cached_nameless(fake_lark_requests):
+    adapter = _plain_feishu_adapter()
+    requests = []
+    body = {"code": 0, "data": {"items": [{"member_id": "ou_alice", "name": "Alice"}], "has_more": False}}
+
+    def _request(req):
+        requests.append(req)
+        return SimpleNamespace(raw=SimpleNamespace(content=json.dumps(body).encode()))
+
+    adapter._client = SimpleNamespace(request=_request)
+
+    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_ghost", chat_id="oc_chat")) is None
+    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_ghost", chat_id="oc_chat")) is None
+    assert len(requests) == 1
+
+
+def test_human_sender_name_needs_a_chat(fake_lark_requests):
+    adapter = _plain_feishu_adapter()
+    adapter._client = SimpleNamespace(request=lambda req: pytest.fail("no chat, no lookup"))
+    assert asyncio.run(adapter._resolve_sender_name_from_api("ou_bob")) is None
 
 
 def _reaction_adapter(*, delete_success=True):

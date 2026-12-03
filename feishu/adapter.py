@@ -76,6 +76,13 @@ _LARK_SDK_IMPORTS = (
 )
 lark = FeishuWSClient = None  # type: ignore[assignment]
 globals().update({name: None for _, names in _LARK_SDK_IMPORTS for name in names})
+_CARDKIT_SDK_NAMES = (
+    "CreateCardRequest", "CreateCardRequestBody",
+    "ContentCardElementRequest", "ContentCardElementRequestBody",
+    "SettingsCardRequest", "SettingsCardRequestBody",
+    "UpdateCardRequest", "UpdateCardRequestBody", "Card",
+)
+globals().update({name: None for name in _CARDKIT_SDK_NAMES})
 FEISHU_AVAILABLE = False
 _lark_import_lock = threading.Lock()
 
@@ -207,6 +214,34 @@ _FEISHU_REACTION_FAILURE = "CrossMark"
 # delete-failures, not a capacity plan.
 _FEISHU_PROCESSING_REACTION_CACHE_SIZE = 1024
 _FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512       # LRU cap for reply-context message text lookups
+# A plain in-topic reply carries parent_id == root_id; tell the agent it is not a quote.
+_FEISHU_TOPIC_ROOT_REPLY_NOTE = (
+    "话题首条（用户没点引用，只是在话题里回复；他答的是话题里最新的提问，不一定是这条）："
+)
+
+_FEISHU_STREAM_CARD_ELEMENT_ID = "md_body"
+_FEISHU_STREAM_CARD_PREFIX = "card:"
+_FEISHU_STREAM_CARD_MAX_CHARS = 28000  # keep under CardKit element content limits
+# Markdown tables in a card split columns evenly with no width control, so a final card swaps
+# them for native ``table`` elements sized by content. CardKit renders at most 5 per card.
+_FEISHU_CARD_MAX_TABLES = 5
+_MD_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+_MD_TABLE_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+# A list item line ("- ", "* ", "+ ", "1. "); "**bold**" and "---" are not.
+_MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s")
+
+# Overlay defaults (owner Feishu quiet path).
+_DEFAULT_STREAM_CARD_ENABLED = False
+_DEFAULT_STREAM_CARD_IN_THREAD = False
+_DEFAULT_STREAM_CARD_TITLE = "Hermes"  # stream card header; override with stream_card_title
+_DEFAULT_AUTO_THREAD_ENABLED = True
+_DEFAULT_ROUTE_INBOUND_REACTIONS = False
+_FEISHU_SILENT_REACTION_EMOJIS = frozenset({
+    "THUMBSUP", "Thumbsup", "thumbsup", "OK", "DONE", "HEART", "Heart",
+    "CLAP", "OnIt", "Get", "CheckMark", "CHECK_MARK", "SMILE", "BLUSH",
+    "LAUGH", "Joy", "APPLAUSE", "Fire", "FIRE", "Party", "PARTY",
+    "MUSCLE", "FISTBUMP", "THANKS", "Awesome", "YES",
+})
 
 # QR onboarding constants
 _ONBOARD_ACCOUNTS_URLS = {
@@ -228,6 +263,10 @@ FALLBACK_ATTACHMENT_TEXT = "[Attachment]"
 _PREFERRED_LOCALES = ("zh_cn", "en_us")
 _MARKDOWN_SPECIAL_CHARS_RE = re.compile(r"([\\`*_{}\[\]()#+\-!|>~])")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+")
+_AT_USER_ID_RE = re.compile(
+    r'<at\s+user_id=["\']([^"\']+)["\'][^>]*>(.*?)</at>',
+    re.IGNORECASE | re.DOTALL,
+)
 _MENTION_BOUNDARY_CHARS = frozenset(" \t\n\r.,;:!?、，。；：！？()[]{}<>\"'`")
 _TRAILING_TERMINAL_PUNCT = frozenset(" \t\n\r.!?。！？")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -329,6 +368,15 @@ class FeishuAdapterSettings:
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
+    thread_followup_without_mention: bool = True
+    stream_card_enabled: bool = False
+    stream_card_in_thread: bool = False
+    stream_card_title: str = _DEFAULT_STREAM_CARD_TITLE
+    stream_card_header: bool = True  # False drops the title bar from every stream card build
+    auto_thread_enabled: bool = True
+    route_inbound_reactions: bool = False
+    # open_id -> display name; replaces the member-list profile name for inbound user_name only.
+    sender_name_overrides: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -339,6 +387,10 @@ class FeishuGroupRule:
     allowlist: set[str] = field(default_factory=set)
     blacklist: set[str] = field(default_factory=set)
     require_mention: Optional[bool] = None  # None = inherit global
+    stream_card: Optional[bool] = None
+    stream_card_in_thread: Optional[bool] = None
+    stream_card_title: Optional[str] = None  # None = inherit global
+    stream_card_header: Optional[bool] = None  # None = inherit global
 
 
 @dataclass
@@ -373,7 +425,17 @@ def _escape_markdown_text(text: str) -> str:
 
 
 def _to_boolean(value: Any) -> bool:
-    return value is True or value == 1 or value == "true"
+    """YAML bool, env ``True``/``true``/``1``/``yes``, and int 1 all count as on.
+
+    ``yaml_env_setter`` writes ``str(True)`` → ``'True'``. The old ``== "true"``
+    check treated that as off, so an upgrade that dropped ``extra.stream_card``
+    while leaving ``FEISHU_STREAM_CARD`` silently disabled CardKit.
+    """
+    if value is True or value == 1:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return False
 
 
 def _is_style_enabled(style: dict[str, Any] | None, key: str) -> bool:
@@ -454,6 +516,29 @@ def _build_markdown_post_payload(content: str) -> str:
     return json.dumps({"zh_cn": {"content": rows}}, ensure_ascii=False)
 
 
+def _post_elements_from_md_text(text: str) -> list[dict[str, str]]:
+    """Promote ``<at user_id>`` tags to native post at elements so Feishu pings."""
+    if not text:
+        return [{"tag": "md", "text": ""}]
+    elements: list[dict[str, str]] = []
+    pos = 0
+    for match in _AT_USER_ID_RE.finditer(text):
+        before = text[pos:match.start()]
+        if before:
+            elements.append({"tag": "md", "text": before})
+        user_id = match.group(1).strip()
+        name = (match.group(2) or "").strip()
+        at: dict[str, str] = {"tag": "at", "user_id": user_id}
+        if name:
+            at["user_name"] = name
+        elements.append(at)
+        pos = match.end()
+    rest = text[pos:]
+    if rest or not elements:
+        elements.append({"tag": "md", "text": rest})
+    return elements
+
+
 def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
     """Build Feishu post rows, giving each fenced code block its own row.
 
@@ -463,7 +548,7 @@ def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
     if not content:
         return [[{"tag": "md", "text": ""}]]
     if "```" not in content:
-        return [[{"tag": "md", "text": content}]]
+        return [_post_elements_from_md_text(content)]
 
     rows: list[list[dict[str, str]]] = []
     current: list[str] = []
@@ -473,7 +558,7 @@ def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
         nonlocal current
         segment = "\n".join(current)
         if segment.strip():
-            rows.append([{"tag": "md", "text": segment}])
+            rows.append(_post_elements_from_md_text(segment))
         current = []
 
     for raw_line in content.splitlines():
@@ -1211,6 +1296,11 @@ def _load_lark_oapi() -> bool:
             bound["FeishuWSClient"] = importlib.import_module("lark_oapi.ws").Client
         except (ImportError, AttributeError):
             return False
+        try:
+            cardkit = importlib.import_module("lark_oapi.api.cardkit.v1")
+            bound.update({name: getattr(cardkit, name) for name in _CARDKIT_SDK_NAMES})
+        except (ImportError, AttributeError):
+            bound.update({name: None for name in _CARDKIT_SDK_NAMES})
         bound["FEISHU_AVAILABLE"] = True
         globals().update(bound)
         return True
@@ -1281,6 +1371,120 @@ def _card(title: str, template: str, markdown: str, *, actions: Optional[list[di
     }
 
 
+def _md_table_cells(line: str) -> list[str]:
+    row = line.strip()
+    row = row.removeprefix("|")
+    if row.endswith("|") and not row.endswith("\\|"):
+        row = row[:-1]
+    return [cell.strip().replace("\\|", "|") for cell in _MD_TABLE_CELL_SPLIT_RE.split(row)]
+
+
+def _display_width(text: str) -> int:
+    return sum(2 if ord(ch) > 0x2E7F else 1 for ch in text)
+
+
+def _md_table_element(header: list[str], aligns: list[str], rows: list[list[str]]) -> dict[str, Any]:
+    """Native CardKit table; column widths follow content so an index column stays narrow."""
+    weights = [
+        min(max(_display_width(c) for c in [header[i], *(r[i] for r in rows)]), 60) + 4
+        for i in range(len(header))
+    ]
+    total = sum(weights)
+    widths = [max(1, round(100 * w / total)) for w in weights]
+    widths[widths.index(max(widths))] += 100 - sum(widths)
+    return {
+        "tag": "table",
+        "page_size": min(10, len(rows)),
+        "row_height": "auto",
+        "row_max_height": "999px",
+        "header_style": {"background_style": "grey", "bold": True, "text_align": "left"},
+        "columns": [
+            {
+                "name": f"c{i}",
+                "display_name": re.sub(r"[*`]", "", header[i]),
+                "data_type": "markdown",
+                "width": f"{widths[i]}%",
+                "horizontal_align": aligns[i],
+                "vertical_align": "top",
+            }
+            for i in range(len(header))
+        ],
+        "rows": [{f"c{i}": cell for i, cell in enumerate(row)} for row in rows],
+    }
+
+
+def _md_list_ends_after(lines: list[str], i: int) -> bool:
+    """True when the blank line ``lines[i]`` ends a list: the next non-blank line is neither a
+    list item nor indented continuation (a trailing blank run ends nothing)."""
+    nxt = next((line for line in lines[i + 1:] if line.strip()), None)
+    return nxt is not None and not _MD_LIST_ITEM_RE.match(nxt) and not nxt[:1].isspace()
+
+
+def _markdown_card_elements(markdown: str) -> list[dict[str, Any]]:
+    """Split card markdown into markdown + native table elements; fenced code is left alone.
+
+    Feishu renders a paragraph that follows a list after a blank line as part of the list's last
+    item, so a markdown element also ends at the blank line where a list ends."""
+    elements: list[dict[str, Any]] = []
+    buffer: list[str] = []
+
+    def flush() -> None:
+        text = "\n".join(buffer).strip("\n")
+        if text.strip():
+            elements.append({"tag": "markdown", "content": text})
+        buffer.clear()
+
+    lines = markdown.split("\n")
+    in_fence = False
+    in_list = False
+    tables = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        is_fence = line.lstrip().startswith("```")
+        if is_fence:
+            in_fence = not in_fence
+        is_table = (
+            not in_fence and tables < _FEISHU_CARD_MAX_TABLES and "|" in line
+            and i + 1 < len(lines) and _MD_TABLE_SEPARATOR_RE.match(lines[i + 1])
+        )
+        if is_table:
+            header = _md_table_cells(line)
+            separators = _md_table_cells(lines[i + 1])
+            j = i + 2
+            rows: list[list[str]] = []
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                cells = _md_table_cells(lines[j])
+                rows.append((cells + [""] * len(header))[: len(header)])
+                j += 1
+            if len(separators) == len(header) and rows:
+                aligns = [
+                    "center" if s.startswith(":") and s.endswith(":") else "right" if s.endswith(":") else "left"
+                    for s in separators
+                ]
+                flush()
+                elements.append(_md_table_element(header, aligns, rows))
+                tables += 1
+                in_list = False
+                i = j
+                continue
+        if is_fence or not in_fence:
+            if not line.strip():
+                if in_list and _md_list_ends_after(lines, i):
+                    flush()  # the blank line itself is dropped: no empty element
+                    in_list = False
+                    i += 1
+                    continue
+            elif not is_fence and _MD_LIST_ITEM_RE.match(line):
+                in_list = True
+            elif not line[:1].isspace():
+                in_list = False  # an unindented paragraph, heading or fence line ends the list
+        buffer.append(line)
+        i += 1
+    flush()
+    return elements
+
+
 def _sdk_build(request_cls: Any, **fields: Any) -> Any:
     """``request_cls.builder().<field>(value)...build()``; SimpleNamespace when the SDK is unbound."""
     if request_cls is None:
@@ -1299,6 +1503,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     supports_code_blocks = True  # Feishu renders fenced code blocks
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     serial_receive_loop = True  # a chat's next message waits on its lock (_handle_message_with_guards)
+    REQUIRES_EDIT_FINALIZE = True  # CardKit must close streaming_mode on the last edit
+
     MAX_MESSAGE_LENGTH = 8000
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
@@ -1354,6 +1560,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._init_choice_card_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
+        # CardKit streaming state: card_id → sequence / om_ maps.
+        self._stream_card_sequences: dict[str, int] = {}
+        self._stream_card_message_ids: dict[str, str] = {}
+        self._stream_message_to_card: dict[str, str] = {}
         self._load_seen_message_ids()
 
     @staticmethod
@@ -1363,6 +1573,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
         def _secret(name: str, default: str = "") -> str:
             return _get_scoped_secret(name, default).strip()
+
+        def _sender_name_overrides(raw: Any) -> dict[str, str]:
+            # Blank keys/values count as unset so a stray "" never blanks out a real profile name.
+            if not isinstance(raw, dict):
+                return {}
+            pairs = ((str(k).strip(), str(v).strip()) for k, v in raw.items() if v is not None)
+            return {k: v for k, v in pairs if k and v}
 
         def _extra_or_secret(key: str, env: str, default: str = "") -> str:
             return str(_shared_extra_or_secret(extra, key, env, default)).strip()
@@ -1381,6 +1598,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     blacklist=_id_set(rule_cfg.get("blacklist", [])),
                     # Only override when explicitly set — missing vs false must not collapse.
                     require_mention=_to_boolean(rule_cfg["require_mention"]) if "require_mention" in rule_cfg else None,
+                    stream_card=_to_boolean(rule_cfg["stream_card"]) if "stream_card" in rule_cfg else None,
+                    stream_card_in_thread=_to_boolean(rule_cfg["stream_card_in_thread"]) if "stream_card_in_thread" in rule_cfg else None,
+                    stream_card_title=str(rule_cfg.get("stream_card_title") or "").strip() or None,
+                    stream_card_header=_to_boolean(rule_cfg["stream_card_header"]) if "stream_card_header" in rule_cfg else None,
                 )
 
         # Scoped read: under multiplex a secondary profile's .env must govern its own adapter; yaml
@@ -1425,6 +1646,28 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             default_group_policy=str(extra.get("default_group_policy", "")).strip().lower(),
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
+            thread_followup_without_mention=_to_boolean(
+                extra.get("thread_followup_without_mention", _get_scoped_secret("FEISHU_THREAD_FOLLOWUP_WITHOUT_MENTION", "true"))
+            ),
+            stream_card_enabled=_to_boolean(
+                extra.get("stream_card", _get_scoped_secret("FEISHU_STREAM_CARD", str(_DEFAULT_STREAM_CARD_ENABLED).lower()))
+            ),
+            stream_card_in_thread=_to_boolean(
+                extra.get("stream_card_in_thread", _get_scoped_secret("FEISHU_STREAM_CARD_IN_THREAD", str(_DEFAULT_STREAM_CARD_IN_THREAD).lower()))
+            ),
+            stream_card_title=str(
+                extra.get("stream_card_title") or _get_scoped_secret("FEISHU_STREAM_CARD_TITLE", "") or ""
+            ).strip() or _DEFAULT_STREAM_CARD_TITLE,
+            stream_card_header=_to_boolean(
+                extra.get("stream_card_header", _get_scoped_secret("FEISHU_STREAM_CARD_HEADER", "true"))
+            ),
+            auto_thread_enabled=_to_boolean(
+                extra.get("auto_thread", _get_scoped_secret("FEISHU_AUTO_THREAD", str(_DEFAULT_AUTO_THREAD_ENABLED).lower()))
+            ),
+            route_inbound_reactions=_to_boolean(
+                extra.get("route_inbound_reactions", _get_scoped_secret("FEISHU_ROUTE_INBOUND_REACTIONS", str(_DEFAULT_ROUTE_INBOUND_REACTIONS).lower()))
+            ),
+            sender_name_overrides=_sender_name_overrides(extra.get("sender_name_overrides")),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1661,18 +1904,59 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """Send a Feishu message."""
+        """Send a Feishu message: a CardKit stream card when ``_uses_stream_card``, else classic.
+
+        ``_interim_send`` is always dropped (quiet overlay). A preview whose card
+        could not be created goes out as a real classic message: reporting success
+        without an id makes the stream consumer count that text as shown, and the
+        final then loses its head.
+        """
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
+        meta = metadata or {}
+        if meta.get("_interim_send"):
+            logger.debug("[Feishu] drop mid-turn process send chat=%s", chat_id)
+            return SendResult(success=True, message_id=None)
+
         formatted = self.format_message(content)
-        chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-        # Decide markdown-vs-text once for the whole message: a chunk of a long
-        # markdown reply may be plain prose that fails the per-chunk regex and would
-        # otherwise render as literal ``**bold`` / fences while other chunks render.
-        # Lock the markdown decision at the whole-message level so every chunk consistently uses ``post``.
-        # See #26841.
-        prefer_post = bool(_MARKDOWN_HINT_RE.search(formatted))
+        result: Optional[SendResult] = None
+        if formatted.strip() and self._uses_stream_card(chat_id, metadata):
+            result = await self._send_stream_card(
+                chat_id=chat_id,
+                content=formatted,
+                reply_to=reply_to,
+                metadata=metadata,
+                finalize=not bool(meta.get("expect_edits")),
+            )
+            if result is None:
+                logger.warning("[Feishu] Stream card send failed; falling back to post/text")
+        if result is None:
+            result = await self._send_post_or_text(
+                chat_id=chat_id, content=formatted, reply_to=reply_to, metadata=metadata,
+            )
+        if self._wants_classic_message(meta) and result.success:
+            mid = str(result.message_id or "")
+            if not mid.startswith("om_"):
+                return SendResult(
+                    success=False,
+                    error=f"plain send returned non-threadable id {mid!r}",
+                )
+        return result
+
+    async def _send_post_or_text(
+        self, *, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        """Classic post/text send. ``content`` is already ``format_message``'d.
+
+        ``hermes feishu send`` lands here. The v0.21.4 overlay called this
+        without defining it, so every relay failed closed and the hook fell
+        back to a private card.
+        """
+        chunks = self.truncate_message(content, self.MAX_MESSAGE_LENGTH)
+        # One markdown decision for the whole message: a prose chunk of a long
+        # markdown reply must stay ``post`` (#26841).
+        prefer_post = bool(_MARKDOWN_HINT_RE.search(content))
 
         async def _send_plain(chunk: str) -> Any:
             return await self._feishu_send_with_retry(
@@ -1710,11 +1994,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return SendResult(success=False, error=shown or str(exc))
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
-        """Edit a previously sent Feishu text/post message."""
+        """Edit a previously sent Feishu message (CardKit ``card:`` id or post/text)."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
         content = self.format_message(content)
+        card_id = self._stream_card_id_from_message_id(message_id)
+        if card_id:
+            return await self._edit_stream_card(
+                card_id=card_id, content=content, finalize=finalize,
+                message_id=message_id, chat_id=chat_id,
+            )
 
         async def _update(msg_type: str, payload: str) -> SendResult:
             body = self._build_update_message_body(msg_type=msg_type, content=payload)
@@ -2208,7 +2498,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
         Approval/update-prompt/clarify/picker buttons return the settled card inline (the only
         reliable way to sync all clients) and schedule any async resolution; other clicks are routed
-        as synthetic commands via ``_handle_card_action_event``.
+        as synthetic commands via ``_handle_card_action_event`` and acknowledged with a toast.
         """
         loop = self._loop
         if not self._loop_accepts_callbacks(loop):
@@ -2220,8 +2510,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         for key, handler in self._CARD_ACTION_ROUTES if isinstance(action_value, dict) else ():
             if action_value.get(key):
                 return getattr(self, handler)(event=event, action_value=action_value, loop=loop)
-        self._submit_on_loop(loop, self._handle_card_action_event(data))
-        return self._card_response()
+        queued = self._submit_on_loop(loop, self._handle_card_action_event(data))  # settles the card seconds later
+        return self._card_toast(t("platform.feishu.card_action.received"), "info") if queued else self._card_response()
 
     @staticmethod
     def _loop_accepts_callbacks(loop: Any) -> bool:
@@ -2253,10 +2543,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             response.card = card
         return response
 
-    def _card_toast(self, text: str) -> Any:
+    def _card_toast(self, text: str, kind: str = "warning") -> Any:
         """Card-callback response that leaves the card as is and shows *text* to the clicker only."""
         if (response := self._card_response()) is not None and (toast := CallBackToast) is not None:  # health: allow F821 -- bound with the other SDK names by _load_lark_oapi
-            response.toast, response.toast.type, response.toast.content = toast(), "warning", text
+            response.toast, response.toast.type, response.toast.content = toast(), kind, text
         return response
 
     def _handle_approval_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
@@ -2374,6 +2664,36 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return True
         self._card_action_tokens[token] = now
         return False
+
+    async def _dispatch_card_plugin_command(self, event: MessageEvent) -> bool:
+        """Run a card click's plugin command now; False leaves the click to the guarded pipeline.
+
+        A queued click waits for the chat's whole agent turn (or for an earlier click still in its
+        handler) and the clicker gets the busy ack. A click whose ``/card`` command a plugin
+        registered therefore skips the per-chat lock and the session guard and is dispatched inline,
+        like a bypass command. ``_hermes_plugin_command_inline`` tells the runner to run it through
+        the same admission, slash access and command hooks as an idle chat, then the plugin handler,
+        and never to queue, interrupt or start an agent turn. The reply is sent as a bypass
+        command's is. Built-in and unregistered commands keep the guarded path."""
+        command = event.get_command()
+        if not command or getattr(self, "_message_handler", None) is None:  # bare adapters have none
+            return False
+        try:
+            from hermes_cli.plugins import get_plugin_command_handler
+            if get_plugin_command_handler(command.replace("_", "-")) is None:
+                return False
+        except Exception:
+            logger.debug("[Feishu] Plugin command lookup failed for /%s", command, exc_info=True)
+            return False
+        if self._drop_unresolved(event):  # identity first, as handle_message does
+            return True
+        event._hermes_plugin_command_inline = True
+        logger.info("[Feishu] Card click /%s runs inline (plugin command, not queued)", command)
+        try:
+            await self._dispatch_inline_reply(event, log_cmd=command)
+        except Exception as exc:
+            logger.error("[Feishu] Card plugin command '/%s' failed: %s", command, exc, exc_info=True)
+        return True
 
     # --- Per-chat serialization and typing indicator ---
     def _get_chat_lock(self, chat_id: str) -> asyncio.Lock:
@@ -2507,15 +2827,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             if hint:
                 text = f"{hint}\n\n{text}" if text else hint
 
-        # Only a native ``thread_id`` marks a topic. ``root_id`` is present on every quoted reply
-        # too, so using it as a fallback (#19711) turned ordinary quote replies into topic
-        # sessions and pushed the bot's answer into a fresh thread (#20548).
-        thread_id = getattr(message, "thread_id", None) or None
-        reply_to_message_id = (
-            getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
-            or getattr(message, "root_id", None) or None
-        )
+        thread_id = self._resolve_inbound_thread_id(message, chat_type=chat_type, message_id=message_id)
+        reply_to_message_id = self._resolve_inbound_reply_to(message)
         reply_to_text = await self._fetch_message_text(reply_to_message_id) if reply_to_message_id else None
+        if reply_to_text and self._inbound_reply_is_topic_root(message):
+            reply_to_text = f"{_FEISHU_TOPIC_ROOT_REPLY_NOTE}{reply_to_text}"
         sender_primary = (
             getattr(sender_id, "open_id", None) or getattr(sender_id, "user_id", None)
             or getattr(sender_id, "union_id", None) or "<unknown>"
@@ -2528,7 +2844,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
 
         chat_info = await self.get_chat_info(chat_id)
-        sender_profile = await self._resolve_sender_profile(sender_id, is_bot=is_bot)
+        sender_profile = await self._resolve_sender_profile(sender_id, chat_id=chat_id, is_bot=is_bot)
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_info.get("name") or chat_id or "Feishu Chat",
@@ -2549,6 +2865,28 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             timestamp=datetime.now(),
         )
         await self._dispatch_inbound_event(normalized)
+
+    def _resolve_inbound_thread_id(self, message: Any, *, chat_type: str, message_id: str) -> Optional[str]:
+        """Group first @ becomes a message topic; DMs stay flat even when quoting a card."""
+        if chat_type == "p2p":
+            return None
+        root_id = getattr(message, "root_id", None) or None
+        native_thread = getattr(message, "thread_id", None) or None
+        if root_id or native_thread:
+            return root_id or native_thread
+        if getattr(self, "_auto_thread_enabled", True) and message_id:
+            return message_id
+        return None
+
+    @staticmethod
+    def _resolve_inbound_reply_to(message: Any) -> Optional[str]:
+        # parent/upper is the quoted card; root_id is the topic root and would steal the quote body.
+        return getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None) or None
+
+    @staticmethod
+    def _inbound_reply_is_topic_root(message: Any) -> bool:
+        parent_id = getattr(message, "parent_id", None)
+        return bool(parent_id) and parent_id == getattr(message, "root_id", None)
 
     async def _dispatch_inbound_event(self, event: MessageEvent) -> None:
         """Apply Feishu-specific burst protection before entering the base adapter."""
@@ -3108,16 +3446,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return FeishuAdapter._default_image_media_type(ext)
         return ""
 
-    async def _resolve_sender_profile(self, sender_id: Any, *, is_bot: bool = False) -> dict[str, Optional[str]]:
+    async def _resolve_sender_profile(
+        self, sender_id: Any, *, chat_id: str = "", is_bot: bool = False,
+    ) -> dict[str, Optional[str]]:
         """Map Feishu's ID tiers onto SessionSource: user_id (tenant) > open_id (app) as primary,
         union_id (developer-scoped, cross-app stable) as user_id_alt — session keys prefer the alt."""
         open_id = getattr(sender_id, "open_id", None) or None
         user_id = getattr(sender_id, "user_id", None) or None
         union_id = getattr(sender_id, "union_id", None) or None
-        primary_id = user_id or open_id
-        name_lookup_id = open_id if is_bot else (primary_id or union_id)  # bots/basic_batch only takes open_id
-        display_name = await self._resolve_sender_name_from_api(name_lookup_id, is_bot=is_bot)
-        return {"user_id": primary_id, "user_name": display_name, "user_id_alt": union_id}
+        override = getattr(self, "_sender_name_overrides", {}).get(open_id.strip()) if open_id else None
+        display_name = override or await self._resolve_sender_name_from_api(open_id, chat_id=chat_id, is_bot=is_bot)
+        return {"user_id": user_id or open_id, "user_name": display_name, "user_id_alt": union_id}
 
     def _get_cached_sender_name(self, sender_id: Optional[str]) -> Optional[str]:
         """Return a cached sender name only while its TTL is still valid."""
@@ -3130,40 +3469,55 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._sender_name_cache.pop(sender_id, None)
         return None
 
-    async def _resolve_sender_name_from_api(self, sender_id: Optional[str], *, is_bot: bool = False) -> Optional[str]:
-        """Bots go via bot/basic_batch (contact API has no bot names). Failures are silent — never block the pipeline."""
-        trimmed = sender_id.strip() if sender_id and self._client else ""
+    async def _resolve_sender_name_from_api(
+        self, open_id: Optional[str], *, chat_id: str = "", is_bot: bool = False,
+    ) -> Optional[str]:
+        """Bots go via bot/basic_batch; people via the chat's member list (the bot is always a member,
+        while the contact API needs a contact scope and visibility range most tenants never grant).
+        Failures are silent — never block the pipeline."""
+        trimmed = open_id.strip() if open_id and self._client else ""
         if not trimmed:
             return None
-        now = time.time()
         cached_name = self._get_cached_sender_name(trimmed)
         if cached_name is not None:
             return cached_name or None  # "" cached means "known nameless"
         if is_bot:
             names = await self._fetch_bot_names([trimmed])
-            if names is None:
-                return None
-            for oid, name in names.items():
-                self._sender_name_cache[oid] = (name, now + _FEISHU_SENDER_NAME_TTL_SECONDS)
-            hit = self._sender_name_cache.get(trimmed)
-            return (hit[0] or None) if hit else None
+        else:
+            names = await self._fetch_chat_member_names(chat_id) if chat_id else None
+        if names is None:
+            return None
+        expire_at = time.time() + _FEISHU_SENDER_NAME_TTL_SECONDS
+        for oid, name in names.items():
+            self._sender_name_cache[oid] = (name, expire_at)
+        name = names.get(trimmed, "")
+        self._sender_name_cache[trimmed] = (name, expire_at)
+        return name or None
+
+    async def _fetch_chat_member_names(self, chat_id: str) -> Optional[dict[str, str]]:
+        """open_id → name for every member of ``chat_id`` (groups and p2p chats alike)."""
+        names: dict[str, str] = {}
+        page_token = ""
         try:
-            from lark_oapi.api.contact.v3 import GetUserRequest  # lazy import
-            id_type = "open_id" if trimmed.startswith("ou_") else "union_id" if trimmed.startswith("on_") else "user_id"
-            request = GetUserRequest.builder().user_id(trimmed).user_id_type(id_type).build()
-            response = await self._run_blocking(self._client.contact.v3.user.get, request)
-            if not response or not response.success():
-                return None
-            user = getattr(getattr(response, "data", None), "user", None)
-            candidates = (getattr(user, k, None) for k in ("name", "display_name", "nickname", "en_name"))
-            name = next((value for value in candidates if value), None)
-            if name and isinstance(name, str) and name.strip():
-                name = name.strip()
-                self._sender_name_cache[trimmed] = (name, now + _FEISHU_SENDER_NAME_TTL_SECONDS)
-                return name
+            while True:
+                queries = [("member_id_type", "open_id"), ("page_size", "100")]
+                if page_token:
+                    queries.append(("page_token", page_token))
+                content = await self._tenant_get_raw(f"/open-apis/im/v1/chats/{chat_id}/members", queries=queries)
+                payload = json.loads(content) if content else {}
+                if payload.get("code") != 0:
+                    logger.debug("[Feishu] chat members lookup for %s failed: %s", chat_id, payload.get("msg"))
+                    return None
+                data = payload.get("data") or {}
+                for item in data.get("items") or []:
+                    if item.get("member_id"):
+                        names[item["member_id"]] = str(item.get("name") or "").strip()
+                page_token = data.get("page_token") or ""
+                if not data.get("has_more") or not page_token:
+                    return names
         except Exception:
-            logger.debug("[Feishu] Failed to resolve sender name for %s", sender_id, exc_info=True)
-        return None
+            logger.debug("[Feishu] Failed to fetch chat members for %s", chat_id, exc_info=True)
+            return None
 
     async def _tenant_get_raw(self, uri: str, *, queries: Optional[list[tuple[str, str]]] = None) -> Any:
         """GET ``uri`` with the tenant token via the raw client; returns the raw response content."""
@@ -3278,7 +3632,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if not self._allow_group_message(getattr(sender, "sender_id", None), chat_id, is_bot=is_bot):
             return "group_policy_rejected"
         if require_mention and not self._mentions_self(message):
-            return "group_policy_rejected"
+            if not self._is_native_topic_followup(message, sender):
+                return "group_policy_rejected"
         return None
 
     # Class default so the first drop after construction is the one that warns.
@@ -3329,11 +3684,79 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return bool(sender_ids and not (sender_ids & blacklist))
         return bool(sender_ids and (sender_ids & self._allowed_group_users))
 
+    def _is_native_topic_followup(self, message: Any, sender: Any = None) -> bool:
+        """True only when THIS sender may continue OUR topic without @."""
+        if not getattr(self, "_thread_followup_without_mention", True):
+            return False
+        if getattr(message, "chat_type", "p2p") == "p2p":
+            return False
+        root_id = getattr(message, "root_id", None) or None
+        thread_id = getattr(message, "thread_id", None) or None
+        if not (root_id or thread_id):
+            return False
+        # "@Bob 要上线一下" in our topic is addressed to Bob, not to us: only @ to us re-admits it.
+        if self._mentions_other(message):
+            return False
+        entry = self._topic_session_entry(
+            chat_id=getattr(message, "chat_id", "") or "",
+            root_id=root_id,
+            thread_id=thread_id,
+        )
+        if entry is None:
+            return False
+        return self._topic_followup_sender_matches(entry, sender)
+
+    def _topic_session_entry(
+        self, *, chat_id: str, root_id: Optional[str], thread_id: Optional[str],
+    ) -> Any:
+        store = getattr(self, "_session_store", None)
+        if store is None or not chat_id:
+            return None
+        lookup = getattr(store, "lookup_by_session_key", None)
+        peek = getattr(store, "peek_session_id", None)
+        if not callable(lookup) and not callable(peek):
+            return None
+        from gateway.config import Platform
+        from gateway.session import SessionSource, build_session_key
+
+        per_user = bool(self.config.extra.get("group_sessions_per_user", True))
+        thread_per_user = bool(self.config.extra.get("thread_sessions_per_user", False))
+        for candidate in (root_id, thread_id):
+            if not candidate:
+                continue
+            source = SessionSource(
+                platform=Platform(PLATFORM_NAME), chat_id=chat_id, chat_type="group", thread_id=candidate,
+            )
+            key = build_session_key(
+                source, group_sessions_per_user=per_user, thread_sessions_per_user=thread_per_user,
+            )
+            try:
+                if callable(lookup):
+                    entry = lookup(key)
+                    if entry is not None:
+                        return entry
+                elif callable(peek) and peek(key):
+                    return SimpleNamespace(origin=None)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _topic_followup_sender_matches(entry: Any, sender: Any) -> bool:
+        sender_ids = _sender_identity(sender)
+        if not sender_ids:
+            return False
+        origin = getattr(entry, "origin", None)
+        origin_ids = frozenset(
+            v for v in (getattr(origin, "user_id", None), getattr(origin, "user_id_alt", None)) if v
+        )
+        if not origin_ids:
+            return False
+        return bool(sender_ids & origin_ids)
+
     def _mentions_self(self, message: Any) -> bool:
-        # @_all is Feishu's @everyone placeholder.
+        # @_all / @everyone is a broadcast, not a directed bot mention.
         raw_content = getattr(message, "content", "") or ""
-        if "@_all" in raw_content:
-            return True
         mentions = getattr(message, "mentions", None) or []
         if mentions and self._message_mentions_bot(mentions):
             return True
@@ -3343,8 +3766,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     def _message_mentions_bot(self, mentions: list[Any]) -> bool:
         # Same precedence as _FeishuBotIdentity.matches (open_id > user_id > name); a non-empty
         # bot_name here only matches an exact stripped name, while an empty bot_name never matches.
+        # @_all is never a self-mention even if the payload carries extra ids/names.
         bot = self._bot_identity()
         for mention in mentions:
+            if str(getattr(mention, "key", "") or "") == "@_all":
+                continue
             mention_id = getattr(mention, "id", None)
             if bot.matches(
                 open_id=(getattr(mention_id, "open_id", None) or "").strip(),
@@ -3356,6 +3782,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     def _post_mentions_bot(self, mentions: list[FeishuMentionRef]) -> bool:
         return any(m.is_self for m in mentions)
+
+    def _mentions_other(self, message: Any) -> bool:
+        """True when the message @-mentions a person or another bot (not us; @all is a broadcast)."""
+        normalized = self._normalize(
+            getattr(message, "message_type", "") or "", getattr(message, "content", "") or "",
+            getattr(message, "mentions", None),
+        )
+        return any(not m.is_self and not m.is_all for m in normalized.mentions)
 
     def _bot_identity(self) -> _FeishuBotIdentity:
         return _FeishuBotIdentity(open_id=self._bot_open_id, user_id=self._bot_user_id, name=self._bot_name)
@@ -3482,6 +3916,376 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if lock is None:
             lock = self._dedup_persist_lock = asyncio.Lock()
         return lock
+
+    def _chat_flag(self, chat_id: str, field_name: str, default: bool) -> bool:
+        """``group_rules[chat_id].<field_name>`` when set, else the platform-wide *default*."""
+        rule = getattr(self, "_group_rules", {}).get(chat_id) if chat_id else None
+        value = getattr(rule, field_name, None) if rule else None
+        return bool(default if value is None else value)
+
+    def _stream_card_title_for(self, chat_id: Optional[str]) -> str:
+        """``group_rules[chat_id].stream_card_title`` when set, else the platform-wide title."""
+        rule = getattr(self, "_group_rules", {}).get(chat_id) if chat_id else None
+        title = getattr(rule, "stream_card_title", None) if rule else None
+        return title or getattr(self, "_stream_card_title", "") or _DEFAULT_STREAM_CARD_TITLE
+
+    def _uses_stream_card(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> bool:
+        """The one delivery decision: a CardKit stream card, or a classic post/text.
+
+        ``send`` and ``stream_is_message_for_chat`` both read it, so the stream
+        consumer keeps one card open across tools exactly when ``send`` makes one.
+        """
+        if not self._chat_flag(chat_id, "stream_card", getattr(self, "_stream_card_enabled", False)):
+            return False
+        client = getattr(self, "_client", None)
+        if not client or not hasattr(client, "cardkit"):
+            return False
+        meta = metadata or {}
+        if self._wants_classic_message(meta):
+            return False
+        if meta.get("thread_id") or meta.get("reply_in_thread"):
+            return self._chat_flag(
+                chat_id, "stream_card_in_thread", getattr(self, "_stream_card_in_thread", False))
+        return True
+
+    def stream_is_message_for_chat(
+        self, chat_id: str, metadata: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """One CardKit card across tools: the same answer ``send`` gives."""
+        return self._uses_stream_card(chat_id, metadata)
+
+    @staticmethod
+    def _wants_classic_message(metadata: Optional[dict[str, Any]] = None) -> bool:
+        """True when the caller asked for a threadable classic post (``hermes feishu send``)."""
+        meta = metadata or {}
+        return bool(meta.get("plain") or meta.get("force_classic_message") or meta.get("force_post"))
+
+    @staticmethod
+    def _stream_card_message_id(card_id: str) -> str:
+        return f"{_FEISHU_STREAM_CARD_PREFIX}{card_id}"
+
+    @staticmethod
+    def _card_reply_anchor(
+        reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Pick a message.reply target for CardKit interactive sends.
+
+        Feishu rejects ``receive_id_type=thread_id`` for interactive cards
+        with 99992402. Topics must reply against an ``om_*`` id.
+        """
+        meta = metadata or {}
+        for candidate in (reply_to, meta.get("reply_to_message_id"), meta.get("thread_id")):
+            if candidate and str(candidate).startswith("om_"):
+                return str(candidate)
+        return None
+
+    @staticmethod
+    def _stream_card_id_from_message_id(message_id: str) -> Optional[str]:
+        if not message_id or not str(message_id).startswith(_FEISHU_STREAM_CARD_PREFIX):
+            return None
+        card_id = str(message_id)[len(_FEISHU_STREAM_CARD_PREFIX):].strip()
+        return card_id or None
+
+    def _next_stream_card_sequence(self, card_id: str) -> int:
+        sequences = getattr(self, "_stream_card_sequences", None)
+        if sequences is None:
+            sequences = self._stream_card_sequences = {}
+        nxt = int(sequences.get(card_id, 0)) + 1
+        sequences[card_id] = nxt
+        return nxt
+
+    @staticmethod
+    def _prepare_stream_card_content(content: str) -> str:
+        text = _AT_USER_ID_RE.sub(
+            lambda match: f'<at id="{match.group(1)}"></at>',
+            (content or "").strip(),
+        )
+        if not text:
+            text = "…"
+        if len(text) > _FEISHU_STREAM_CARD_MAX_CHARS:
+            text = text[: _FEISHU_STREAM_CARD_MAX_CHARS - 1] + "…"
+        return text
+
+    def _build_stream_card_json(
+        self, content: str, *, streaming: bool, chat_id: Optional[str] = None,
+        native_tables: bool = False,
+    ) -> str:
+        body = self._prepare_stream_card_content(content)
+        elements = [{
+            "tag": "markdown",
+            "content": body,
+            "element_id": _FEISHU_STREAM_CARD_ELEMENT_ID,
+        }]
+        if native_tables:
+            elements = _markdown_card_elements(body)
+        card = {
+            "schema": "2.0",
+            "config": {
+                "streaming_mode": bool(streaming),
+                "summary": {"content": "[生成中…]" if streaming else body[:80]},
+                "streaming_config": {
+                    "print_frequency_ms": {"default": 50, "android": 50, "ios": 50, "pc": 50},
+                    "print_step": {"default": 2, "android": 2, "ios": 2, "pc": 2},
+                    "print_strategy": "fast",
+                },
+                "width_mode": "default",
+                "enable_forward": True,
+            },
+            "body": {"elements": elements},
+        }
+        # Every full card build (create, native-table swap, table restore) goes through here,
+        # so the header choice holds for the whole card lifetime. Schema 2.0 allows no header.
+        if self._chat_flag(chat_id or "", "stream_card_header", getattr(self, "_stream_card_header", True)):
+            card["header"] = {
+                "title": {"tag": "plain_text", "content": self._stream_card_title_for(chat_id)},
+                "template": "blue",
+            }
+        return json.dumps(card, ensure_ascii=False)
+
+    async def _create_stream_card_entity(
+        self, content: str, chat_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if CreateCardRequest is None or CreateCardRequestBody is None:
+            logger.warning("[Feishu] CardKit SDK types not loaded; cannot stream card")
+            return None
+        if getattr(self._client, "cardkit", None) is None:
+            logger.warning("[Feishu] Lark client has no cardkit service")
+            return None
+        data = self._build_stream_card_json(content, streaming=True, chat_id=chat_id)
+        request = (
+            CreateCardRequest.builder()
+            .request_body(CreateCardRequestBody.builder().type("card_json").data(data).build())
+            .build()
+        )
+        response = await self._run_blocking(self._client.cardkit.v1.card.create, request)
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] cardkit create failed: code=%s msg=%s",
+                getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return None
+        card_id = self._extract_response_field(response, "card_id")
+        if not card_id:
+            logger.warning("[Feishu] cardkit create missing card_id")
+            return None
+        sequences = getattr(self, "_stream_card_sequences", None)
+        if sequences is None:
+            sequences = self._stream_card_sequences = {}
+        sequences[str(card_id)] = 0
+        return str(card_id)
+
+    async def _send_stream_card(
+        self,
+        *,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]],
+        finalize: bool,
+    ) -> Optional[SendResult]:
+        try:
+            card_id = await self._create_stream_card_entity(
+                content if content.strip() else "…", chat_id=chat_id,
+            )
+            if not card_id:
+                logger.warning("[Feishu] stream card entity was not created")
+                return None
+            logger.info("[Feishu] stream card entity created card_id=%s", card_id)
+            payload = json.dumps({"type": "card", "data": {"card_id": str(card_id)}}, ensure_ascii=False)
+            card_reply_to = self._card_reply_anchor(reply_to, metadata)
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type="interactive", payload=payload,
+                reply_to=card_reply_to, metadata=metadata,
+            )
+            result = self._finalize_send_result(response, "stream card send failed")
+            if not result.success:
+                logger.warning(
+                    "[Feishu] stream card message send failed chat=%s code_msg=%s",
+                    chat_id, result.error,
+                )
+                return None
+            om_message_id = result.message_id or ""
+            stream_message_id = self._stream_card_message_id(card_id)
+            if om_message_id:
+                ids = getattr(self, "_stream_card_message_ids", None)
+                if ids is None:
+                    ids = self._stream_card_message_ids = {}
+                ids[card_id] = om_message_id
+                reverse = getattr(self, "_stream_message_to_card", None)
+                if reverse is None:
+                    reverse = self._stream_message_to_card = {}
+                reverse[om_message_id] = card_id
+            ok = await self._stream_card_content(card_id, content)
+            if not ok:
+                return None
+            if finalize and await self._set_stream_card_mode(card_id, streaming=False, summary=content):
+                await self._apply_native_tables(card_id, content, chat_id)
+            result.message_id = stream_message_id
+            return result
+        except Exception as exc:
+            logger.warning("[Feishu] stream card send exception: %s", exc, exc_info=True)
+            return None
+
+    async def _edit_stream_card(
+        self,
+        *,
+        card_id: str,
+        content: str,
+        finalize: bool,
+        message_id: str,
+        chat_id: Optional[str] = None,
+    ) -> SendResult:
+        try:
+            ok = await self._stream_card_content(card_id, content)
+            if not ok and self._stream_content_closed():
+                # The creating send already closed streaming_mode. Re-open so this
+                # finalize edit can still land, then close again below.
+                # streaming=True does not truncate summary. The full answer
+                # belongs in the card body, not this settings field.
+                reopened = await self._set_stream_card_mode(card_id, streaming=True, summary="")
+                if reopened:
+                    ok = await self._stream_card_content(card_id, content)
+            if not ok:
+                return SendResult(success=False, error="stream card content update failed")
+            if finalize:
+                closed = await self._set_stream_card_mode(card_id, streaming=False, summary=content)
+                if not closed:
+                    logger.warning(
+                        "[Feishu] stream card content updated but failed to close streaming_mode card_id=%s",
+                        card_id,
+                    )
+                else:
+                    await self._apply_native_tables(card_id, content, chat_id)
+            return SendResult(success=True, message_id=message_id)
+        except Exception as exc:
+            logger.error("[Feishu] stream card edit failed card_id=%s: %s", card_id, exc, exc_info=True)
+            return SendResult(success=False, error=str(exc))
+
+    async def _apply_native_tables(self, card_id: str, content: str, chat_id: Optional[str]) -> None:
+        """Closed card only: swap markdown tables for native ones and split markdown where a list ends
+        (``_markdown_card_elements``). On failure the markdown card stays."""
+        data = self._build_stream_card_json(content, streaming=False, chat_id=chat_id, native_tables=True)
+        # One markdown element (no table, no list split) is the card as streamed: nothing to swap.
+        if '"tag": "table"' not in data and len(json.loads(data)["body"]["elements"]) < 2:
+            return
+        if await self._update_stream_card(card_id, data):
+            tables = getattr(self, "_stream_card_tables", None)
+            if tables is None:
+                tables = self._stream_card_tables = {}
+            tables[card_id] = chat_id
+
+    async def _update_stream_card(self, card_id: str, data: str) -> bool:
+        if UpdateCardRequest is None or UpdateCardRequestBody is None or Card is None:
+            return False
+        request = (
+            UpdateCardRequest.builder()
+            .card_id(card_id)
+            .request_body(
+                UpdateCardRequestBody.builder()
+                .card(Card.builder().type("card_json").data(data).build())
+                .sequence(self._next_stream_card_sequence(card_id))
+                .uuid(str(uuid.uuid4()))
+                .build()
+            )
+            .build()
+        )
+        response = await self._run_blocking(self._client.cardkit.v1.card.update, request)
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] stream card update failed card_id=%s code=%s msg=%s",
+                card_id, getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return False
+        return True
+
+    async def _stream_card_content(self, card_id: str, content: str) -> bool:
+        self._stream_content_error_code = None
+        self._stream_content_error_msg = None
+        tables = getattr(self, "_stream_card_tables", None)
+        if tables and card_id in tables:
+            # Native tables replaced the md_body element; restore it before streaming again.
+            chat_id = tables.pop(card_id)
+            data = self._build_stream_card_json(content, streaming=True, chat_id=chat_id)
+            return await self._update_stream_card(card_id, data)
+        if ContentCardElementRequest is None or ContentCardElementRequestBody is None:
+            return False
+        body_text = self._prepare_stream_card_content(content)
+        sequence = self._next_stream_card_sequence(card_id)
+        request = (
+            ContentCardElementRequest.builder()
+            .card_id(card_id)
+            .element_id(_FEISHU_STREAM_CARD_ELEMENT_ID)
+            .request_body(
+                ContentCardElementRequestBody.builder()
+                .content(body_text)
+                .sequence(sequence)
+                .uuid(str(uuid.uuid4()))
+                .build()
+            )
+            .build()
+        )
+        response = await self._run_blocking(self._client.cardkit.v1.card_element.content, request)
+        if not self._response_succeeded(response):
+            code = getattr(response, "code", None)
+            msg = getattr(response, "msg", None)
+            self._stream_content_error_code = code
+            self._stream_content_error_msg = msg
+            logger.warning(
+                "[Feishu] stream content update failed card_id=%s code=%s msg=%s",
+                card_id, code, msg,
+            )
+            return False
+        self._stream_content_error_code = None
+        self._stream_content_error_msg = None
+        return True
+
+    def _stream_content_closed(self) -> bool:
+        """CardKit 300309: streaming_mode was already turned off, so content writes fail."""
+        code = getattr(self, "_stream_content_error_code", None)
+        try:
+            if int(code) == 300309:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return "streaming mode is closed" in str(getattr(self, "_stream_content_error_msg", "") or "").lower()
+
+    async def _set_stream_card_mode(self, card_id: str, *, streaming: bool, summary: str = "") -> bool:
+        if SettingsCardRequest is None or SettingsCardRequestBody is None:
+            return False
+        summary_text = (summary or "").strip()
+        if streaming:
+            summary_text = summary_text or "[生成中…]"
+        else:
+            summary_text = summary_text[:80] if summary_text else "完成"
+        settings = {
+            "config": {
+                "streaming_mode": bool(streaming),
+                "summary": {"content": summary_text},
+                "enable_forward": True,
+            }
+        }
+        sequence = self._next_stream_card_sequence(card_id)
+        request = (
+            SettingsCardRequest.builder()
+            .card_id(card_id)
+            .request_body(
+                SettingsCardRequestBody.builder()
+                .settings(json.dumps(settings, ensure_ascii=False))
+                .sequence(sequence)
+                .uuid(str(uuid.uuid4()))
+                .build()
+            )
+            .build()
+        )
+        response = await self._run_blocking(self._client.cardkit.v1.card.settings, request)
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] stream settings update failed card_id=%s code=%s msg=%s",
+                card_id, getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return False
+        return True
 
     # --- Outbound payload construction and send pipeline ---
     def _build_outbound_payload(self, content: str, *, prefer_post: bool = False) -> tuple[str, str]:
@@ -3614,7 +4418,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         thread_id = (metadata or {}).get("thread_id")
+        # A card click's ``c-…`` token (its dedup id, handed back as reply_to) is no message id: 99992354.
+        reply_to = reply_to if str(reply_to or "").startswith("om_") else None
         effective_reply_to = reply_to or ((metadata or {}).get("reply_to_message_id") if thread_id else None)
+        # Owner overlay: an ``om_`` message id as the thread target must go through
+        # message.reply(reply_in_thread=True). Feishu create only accepts ``omt_`` for
+        # receive_id_type=thread_id (99992402 otherwise).
+        if not effective_reply_to and thread_id and str(thread_id).startswith("om_"):
+            effective_reply_to = str(thread_id)
         if effective_reply_to:
             body = self._build_reply_message_body(
                 content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
@@ -4179,14 +4990,18 @@ _MIGRATION_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _MIGRATION_AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"}
 
 
-async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
-    """standalone_sender_fn: out-of-process delivery (cron without gateway) via a transient adapter."""
+async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
+                           plain=False):
+    """standalone_sender_fn: out-of-process delivery (cron without gateway) via a transient adapter.
+    ``plain`` (``hermes feishu send``) asks the adapter for a classic post so the returned
+    message_id is a real ``om_`` id (owner overlay)."""
     if not await asyncio.to_thread(_load_lark_oapi):
         return send_error("Feishu dependencies not installed. Run `hermes setup` to install Feishu support.")
     try:
         adapter = FeishuAdapter(pconfig)
         adapter._client = adapter._build_lark_client(_sdk_domain(getattr(adapter, "_domain_name", "feishu")))
-        metadata = {"thread_id": thread_id} if thread_id else None
+        metadata = {**( {"thread_id": thread_id} if thread_id else {}),
+                    **({"plain": True} if plain else {})} or None
         last_result = None
         if message.strip():
             last_result = await adapter.send(chat_id, message, metadata=metadata)
@@ -4336,10 +5151,30 @@ def interactive_setup() -> None:
 
 
 def _apply_yaml_config(yaml_cfg: dict, feishu_cfg: dict) -> dict | None:
-    """``apply_yaml_config_fn`` (#24849): bridge config.yaml feishu.allow_bots to FEISHU_ALLOW_BOTS (env wins) and
-    seed ``extra.allow_bots`` so a multiplexed secondary profile's adapter reads its own value."""
-    seeded = _apply_yaml_bridge(feishu_cfg, (("allow_bots", "FEISHU_ALLOW_BOTS", "lower"),))
-    return {"allow_bots": str(seeded["allow_bots"]).lower()} if seeded else None
+    """``apply_yaml_config_fn`` (#24849): bridge config.yaml into env (env wins) and seed extra.
+
+    Keys may live at the platform top level or under ``extra:``. Nested extra wins
+    on a clash so ``platforms.feishu.extra.stream_card`` survives an upgrade that
+    only keeps top-level adapter keys.
+    """
+    extra = feishu_cfg.get("extra")
+    block = {**feishu_cfg, **(extra if isinstance(extra, dict) else {})}
+    seeded = _apply_yaml_bridge(block, (
+        ("allow_bots", "FEISHU_ALLOW_BOTS", "lower"),
+        ("stream_card", "FEISHU_STREAM_CARD", "lower"),
+        ("stream_card_in_thread", "FEISHU_STREAM_CARD_IN_THREAD", "lower"),
+        ("stream_card_title", "FEISHU_STREAM_CARD_TITLE", "str"),
+        ("stream_card_header", "FEISHU_STREAM_CARD_HEADER", "lower"),
+    ))
+    if not seeded:
+        return None
+    out: dict = {}
+    if "allow_bots" in seeded:
+        out["allow_bots"] = str(seeded["allow_bots"]).lower()
+    for key in ("stream_card", "stream_card_in_thread", "stream_card_title", "stream_card_header"):
+        if key in seeded:
+            out[key] = seeded[key]
+    return out or None
 
 
 def app_credentials(extra: dict[str, Any]) -> tuple[str, str]:

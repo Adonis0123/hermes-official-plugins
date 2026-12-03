@@ -95,7 +95,7 @@ def _dispatch_synthetic(package: str) -> str:
     adapter = _adapter(package)
     seen = {}
 
-    async def _profile(_sender):
+    async def _profile(_sender, **_kw):  # owner overlay passes chat_id (patch 2)
         return {"user_id": "u", "user_name": "U", "user_id_alt": None}
 
     async def _chat_info(_chat_id):
