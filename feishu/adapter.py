@@ -2224,19 +2224,18 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> SendResult:
         """Send a Feishu message: a CardKit stream card when ``_uses_stream_card``, else classic.
 
-        ``_interim_send`` is always dropped (quiet overlay). A preview whose card
-        could not be created goes out as a real classic message: reporting success
-        without an id makes the stream consumer count that text as shown, and the
-        final then loses its head.
+        ``_interim_send`` bypasses stream cards (via ``_uses_stream_card``) and goes out as a
+        classic message, so non-final sends (full dangerous-command previews, approval/clarify
+        fallbacks, plugin posts) are delivered without opening or sealing a stream card.
+        Commentary suppression is owned by core's ``display.interim_assistant_messages``.
+        A preview whose card could not be created goes out as a real classic message: reporting
+        success without an id makes the stream consumer count that text as shown, and the final
+        then loses its head.
         """
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
         meta = metadata or {}
-        if meta.get("_interim_send"):
-            logger.debug("[Feishu] drop mid-turn process send chat=%s", chat_id)
-            return SendResult(success=True, message_id=None)
-
         formatted = self.format_message(content)
         result: Optional[SendResult] = None
         if formatted.strip() and self._uses_stream_card(chat_id, metadata):
@@ -4537,7 +4536,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if not client or not hasattr(client, "cardkit"):
             return False
         meta = metadata or {}
-        if self._wants_classic_message(meta):
+        if meta.get("_interim_send") or self._wants_classic_message(meta):
             return False
         if meta.get("thread_id") or meta.get("reply_in_thread"):
             return self._chat_flag(

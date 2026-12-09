@@ -1,3 +1,2 @@
 # Upstream plugin tests deselected by the upgrade gate (one node id per line, then the reason;
 # a bare file is passed as --ignore). Remove a line once the underlying gap is resolved.
-tests/test_feishu_approval_shared_paths.py::test_feishu_full_command_with_a_refused_chunk_leaves_the_card_deny_only  overlay patch 2 drops metadata._interim_send sends as success, which also swallows base_exec_approval.send_full_command

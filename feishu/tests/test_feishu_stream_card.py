@@ -171,14 +171,16 @@ class TestStreamCardSendDispatch(unittest.IsolatedAsyncioTestCase):
         kwargs = adapter._send_stream_card.await_args.kwargs
         self.assertFalse(kwargs["finalize"])
 
-    async def test_interim_send_still_dropped_when_cards_on(self):
+    async def test_interim_send_uses_classic_message_not_stream_card(self):
         adapter = self._adapter(enabled=True)
+        self.assertFalse(adapter.stream_is_message_for_chat("oc_chat", {"_interim_send": True}))
         result = await adapter.send(
-            "oc_chat", "先读", metadata={"_interim_send": True},
+            "oc_chat", "长命令全文", metadata={"_interim_send": True},
         )
         self.assertTrue(result.success)
-        self.assertIsNone(result.message_id)
+        self.assertEqual(result.message_id, "om_post")
         adapter._send_stream_card.assert_not_called()
+        adapter._send_post_or_text.assert_awaited_once()
 
     async def test_card_failure_posts_preview_for_real(self):
         """Card create failing must not drop the preview as success/None: the consumer would
