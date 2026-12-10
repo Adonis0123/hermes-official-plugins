@@ -79,10 +79,13 @@ Commits: [`8d72901724`](https://github.com/Adonis0123/hermes-agent/commit/8d7290
 Card streaming follows the global `streaming.enabled` switch.
 
 **Upstream-able?** Partly.
-The quiet-group defaults (`@_all`, topic follow-up, auto-topic) are owner preferences and
-deliberately contradict three upstream tests in `feishu/tests/test_feishu.py`
+The quiet-group defaults (`@_all`, topic follow-up, auto-topic) and the chat-members sender lookup
+are owner preferences that deliberately contradict six upstream tests in `feishu/tests/test_feishu.py`
 (`test_at_all_still_requires_policy_gate`, `test_explicit_thread_id_is_preserved`,
-`test_regular_reply_root_id_does_not_become_thread_id`). They are skipped on this fork; each skip
+`test_regular_reply_root_id_does_not_become_thread_id`,
+`test_sender_name_falls_back_to_union_id_when_tenant_user_id_is_denied`,
+`test_sender_name_falls_back_to_open_id_when_every_user_id_tier_fails`,
+`test_duplicate_aliases_do_not_cost_extra_lookups`). They are skipped on this fork; each skip
 names the overlay contract that covers the same input.
 The CardKit card and `hermes feishu send` are generic and could be offered as separate opt-in PRs.
 
@@ -150,7 +153,12 @@ applies the idle path's slash access gate and command hooks, runs the plugin thr
 interrupts or starts an agent turn, even when the handler raised. Concurrent clicks each run.
 The handler's non-empty reply is sent to the chat under the reply-anchor rule above. Duplicate tokens
 are still dropped. Built-in commands, unregistered commands, typed messages and other platforms keep
-the guarded path.
+the guarded path. When a plugin registered `/card`, clicks route as `/card <tag> <json>` with
+`message_id` set to the callback token (non-button Card 2.0 callbacks `select_static`,
+`multi_select_static`, `form`, `input` also forward `action.option` / `options` / `form_value` /
+`input_value` / `name` as `_option` / `_options` / `_form_value` / `_input_value` / `_name` inside
+the JSON payload); without a `/card` plugin they keep upstream's `card_button:<tag>` synthetic TEXT
+event with empty `message_id`.
 
 Card clicks and reactions run upstream's `FeishuSyntheticEventsMixin`
 (`adapter_synthetic_events.py`), so each must pass `_admit_synthetic` (the text admission gate) before

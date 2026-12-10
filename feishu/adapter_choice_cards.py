@@ -238,7 +238,10 @@ class FeishuChoiceCardsMixin:
         data = self._namespace_from_mapping(payload)
         action = getattr(getattr(data, "event", None), "action", None)
         if action is not None:
-            action.value = ((payload.get("event") or {}).get("action") or {}).get("value")
+            raw_action = (payload.get("event") or {}).get("action") or {}
+            action.value = raw_action.get("value")
+            if "form_value" in raw_action:
+                action.form_value = raw_action.get("form_value")
         response = self._on_card_action_trigger(data)
         body: dict[str, Any] = {}
         if (card := getattr(response, "card", None)) is not None:

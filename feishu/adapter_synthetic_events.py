@@ -117,18 +117,40 @@ class FeishuSyntheticEventsMixin:
         action = getattr(event, "action", None)
         action_tag = str(getattr(action, "tag", "") or "button")
         action_value = getattr(action, "value", {}) or {}
-        form_value = getattr(action, "form_value", {}) or {}
+        def _plain(val: Any) -> Any:
+            if isinstance(val, SimpleNamespace):
+                return {k: _plain(v) for k, v in vars(val).items()}
+            if isinstance(val, dict):
+                return {k: _plain(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_plain(v) for v in val]
+            return val
+
         has_card_plugin = self._has_card_plugin_command()
         if has_card_plugin:
+            payload: Any = dict(action_value) if isinstance(action_value, dict) else action_value
+            if isinstance(payload, dict):
+                # Forward select_static / multi_select / form / input fields that Feishu places beside action.value.
+                for attr, key in (
+                    ("option", "_option"),
+                    ("options", "_options"),
+                    ("form_value", "_form_value"),
+                    ("input_value", "_input_value"),
+                    ("name", "_name"),
+                ):
+                    extra = _plain(getattr(action, attr, None))
+                    if extra not in (None, "", [], {}) and key not in payload:
+                        payload[key] = extra
             synthetic_text = f"/card {action_tag}"
-            if action_value:
+            if payload:
                 try:
-                    synthetic_text += f" {json.dumps(action_value, ensure_ascii=False)}"
+                    synthetic_text += f" {json.dumps(payload, ensure_ascii=False)}"
                 except (TypeError, ValueError):  # non-JSON value: route the bare tag
                     logger.debug("[Feishu] Card action value is not JSON-serializable", exc_info=True)
             message_type = MessageType.COMMAND
             message_id = token or str(uuid.uuid4())
         else:
+            form_value = _plain(getattr(action, "form_value", None)) or {}
             # Must NOT start with "/": a leading slash makes gateway.run treat the click as an
             # unrecognized slash command instead of handing it to the agent.
             parts = [f"card_button:{action_tag}"]

@@ -294,6 +294,71 @@ class TestNonApprovalCardAction:
         assert not_queued.card is None and not hasattr(not_queued, "toast")
         mock_handle.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_select_static_and_form_fields_are_forwarded(self, monkeypatch):
+        from hermes_cli import plugins as plugins_mod
+
+        monkeypatch.setattr(plugins_mod, "get_plugin_command_handler", lambda name: object() if name == "card" else None)
+        adapter = _make_adapter()
+        adapter._allowed_group_users = frozenset({"ou_user1"})
+
+        data = _make_card_action_data(
+            action_value={"wa": "set_status", "tapd": "tapd:story:1"},
+            token="tok_select",
+        )
+        data.event.action.tag = "select_static"
+        data.event.action.option = "status_11"
+        data.event.action.form_value = {"owner": "Adonis"}
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(adapter, "get_chat_info", new_callable=AsyncMock, return_value={"name": "Test Chat"}),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_handle.assert_called_once()
+        text = mock_handle.call_args[0][0].text
+        assert text.startswith("/card select_static ")
+        forwarded = json.loads(text.split(" ", 2)[2])
+        assert forwarded == {
+            "wa": "set_status",
+            "tapd": "tapd:story:1",
+            "_option": "status_11",
+            "_form_value": {"owner": "Adonis"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_webhook_namespace_form_value_is_serialized(self, monkeypatch):
+        from hermes_cli import plugins as plugins_mod
+
+        monkeypatch.setattr(plugins_mod, "get_plugin_command_handler", lambda name: object() if name == "card" else None)
+        adapter = _make_adapter()
+        adapter._allowed_group_users = frozenset({"ou_user1"})
+
+        data = _make_card_action_data(
+            action_value={"wa": "set_status", "tapd": "tapd:story:1"},
+            token="tok_webhook_form",
+        )
+        data.event.action.form_value = SimpleNamespace(owner="Adonis", note="ok")
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(adapter, "get_chat_info", new_callable=AsyncMock, return_value={"name": "Test Chat"}),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        text = mock_handle.call_args[0][0].text
+        forwarded = json.loads(text.split(" ", 2)[2])
+        assert forwarded["_form_value"] == {"owner": "Adonis", "note": "ok"}
+
 
 # ===========================================================================
 # _on_card_action_trigger — inline card response for approval actions
