@@ -1,2 +1,3 @@
 # Upstream plugin tests deselected by the upgrade gate (one node id per line, then the reason;
 # a bare file is passed as --ignore). Remove a line once the underlying gap is resolved.
+tests/test_approval_shared_burst.py  core v1.0.1 (2ef3598c97) scopes _text_batch_key per sender via shared_sender_suffix; pinned plugin test at a2cd37a61a still asserts mixed senders share one batch key
