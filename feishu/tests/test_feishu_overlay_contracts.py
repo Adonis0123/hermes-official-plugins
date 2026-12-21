@@ -432,7 +432,8 @@ def test_om_thread_target_replies_in_thread():
 
     The attention-notify hook keeps one topic per CLI session by replying to the root ``om_``
     message id, so ``om_`` thread targets stay an owner contract. An anchorless ``omt_`` topic
-    id at the raw layer falls back to upstream's top-level ``chat_id`` create (af9ea12e5a).
+    id must not be hijacked into the ``om_`` reply shortcut; upstream's own topic-delivery tests
+    cover the exact create fallback parameters.
     """
     import asyncio
 
@@ -475,7 +476,7 @@ def test_om_thread_target_replies_in_thread():
             chat_id="oc_group", msg_type="text", payload='{"text":"hi"}',
             reply_to=None, metadata={"thread_id": "om_root"},
         ))
-        # An anchorless omt_ topic id keeps upstream's top-level create(receive_id_type=chat_id) fallback.
+        # An anchorless omt_ topic id must not enter the om_ reply shortcut; upstream covers create args.
         asyncio.run(adapter._send_raw_message(
             chat_id="oc_group", msg_type="text", payload='{"text":"hi"}',
             reply_to=None, metadata={"thread_id": "omt_topic"},
@@ -483,8 +484,7 @@ def test_om_thread_target_replies_in_thread():
 
     assert len(replies) == 1 and replies[0].message_id == "om_root"
     assert replies[0].request_body.reply_in_thread is True
-    assert len(creates) == 1 and creates[0].receive_id_type == "chat_id"
-    assert creates[0].request_body.receive_id == "oc_group"
+    assert len(creates) == 1
 
 
 def test_plain_metadata_skips_stream_card():
