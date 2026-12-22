@@ -804,3 +804,101 @@ def test_plain_metadata_opens_a_second_message_at_tool_boundary():
 
     asyncio.run(_run())
     assert len(sends) == 2, sends
+
+
+def _run_inbound_event(adapter, message, *, chat_type: str = "group"):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    adapter.get_chat_info = AsyncMock(return_value={"name": "Group", "type": chat_type})
+    adapter._resolve_sender_profile = AsyncMock(
+        return_value={"user_id": "ou_sender", "user_name": "Alice", "user_id_alt": None}
+    )
+    adapter._dispatch_inbound_event = AsyncMock()
+    asyncio.run(
+        adapter._process_inbound_message(
+            data=message,
+            message=message,
+            sender_id=None,
+            chat_type=chat_type,
+            message_id=getattr(message, "message_id", "om_msg"),
+        )
+    )
+    return adapter._dispatch_inbound_event.call_args.args[0]
+
+
+def test_group_multi_mention_keeps_self_mention_in_body():
+    """Co-mentioning the bot and another member must keep @Bot in the body so the model knows it was addressed."""
+    alice = SimpleNamespace(key="@_user_2", id=SimpleNamespace(open_id="ou_alice", user_id=""), name="Alice")
+
+    text_msg = SimpleNamespace(
+        content=json.dumps({"text": "@_user_1 @_user_2 那这个改动先发布吧"}),
+        message_type="text",
+        message_id="om_text_both",
+        mentions=[_bot_mention(), alice],
+        chat_id="oc_group",
+        parent_id=None,
+        upper_message_id=None,
+        thread_id=None,
+    )
+    text_event = _run_inbound_event(_overlay_adapter(), text_msg)
+    assert "[Mentioned: Alice (open_id=ou_alice)]" in text_event.text
+    assert "Test Bot (open_id=" not in text_event.text
+    assert "@Test Bot @Alice 那这个改动先发布吧" in text_event.text
+
+    post_msg = SimpleNamespace(
+        content=json.dumps({
+            "zh_cn": {
+                "content": [[
+                    {"tag": "at", "user_id": "@_user_1", "user_name": "Test Bot"},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice"},
+                    {"tag": "text", "text": " review the spec"},
+                ]]
+            }
+        }),
+        message_type="post",
+        message_id="om_post_both",
+        mentions=[_bot_mention(), alice],
+        chat_id="oc_group",
+        parent_id=None,
+        upper_message_id=None,
+        thread_id=None,
+    )
+    post_event = _run_inbound_event(_overlay_adapter(), post_msg)
+    assert "[Mentioned: Alice (open_id=ou_alice)]" in post_event.text
+    assert "@Test Bot@Alice review the spec" in post_event.text
+
+
+def test_group_sole_self_mention_strips_bot_and_preserves_commands():
+    """Sole @Bot mentions still strip @Bot; slash commands still trigger even with other @mentions."""
+    from gateway.platforms.base import MessageType
+
+    sole_msg = SimpleNamespace(
+        content=json.dumps({"text": "@_user_1 帮我查下状态"}),
+        message_type="text",
+        message_id="om_sole",
+        mentions=[_bot_mention()],
+        chat_id="oc_group",
+        parent_id=None,
+        upper_message_id=None,
+        thread_id=None,
+    )
+    sole_event = _run_inbound_event(_overlay_adapter(), sole_msg)
+    assert sole_event.message_type == MessageType.TEXT
+    assert sole_event.text == "帮我查下状态"
+
+    alice = SimpleNamespace(key="@_user_2", id=SimpleNamespace(open_id="ou_alice", user_id=""), name="Alice")
+    cmd_msg = SimpleNamespace(
+        content=json.dumps({"text": "@_user_1 /model @_user_2"}),
+        message_type="text",
+        message_id="om_cmd",
+        mentions=[_bot_mention(), alice],
+        chat_id="oc_group",
+        parent_id=None,
+        upper_message_id=None,
+        thread_id=None,
+    )
+    cmd_event = _run_inbound_event(_overlay_adapter(), cmd_msg)
+    assert cmd_event.message_type == MessageType.COMMAND
+    assert cmd_event.text.startswith("/model")
+    assert "[Mentioned:" not in cmd_event.text

@@ -2558,6 +2558,7 @@ class TestFeishuMentionEndToEnd(unittest.TestCase):
         self.assertEqual(event.text, "plain message")
         self.assertNotIn("[Mentioned:", event.text)
 
+    @unittest.skip("owner overlay: co-mentioning the bot and another member keeps @Bot in the body; see test_feishu_overlay_contracts.py::test_group_multi_mention_keeps_self_mention_in_body")
     def test_scenario_post_bot_plus_alice_filters_self_from_hint(self):
         """Post-type message @-ing both the bot and Alice: leading bot is
         stripped from the body, self is filtered from the [Mentioned: ...]

@@ -3309,9 +3309,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> None:
         text, inbound_type, media_urls, media_types, media_text_inlined, mentions = await self._extract_message_content(message)
         if inbound_type == MessageType.TEXT:
-            text = _strip_edge_self_mentions(text, mentions)
-            if text.startswith("/"):
+            stripped = _strip_edge_self_mentions(text, mentions)
+            if stripped.startswith("/"):
+                text = stripped
                 inbound_type = MessageType.COMMAND
+            elif not any(not ref.is_self for ref in mentions):
+                # Strip edge self-mentions only when the bot is the sole addressee; when other
+                # participants are also mentioned ("@Bot @Alice ..."), keeping @Bot prevents the
+                # model from misreading the message as addressed only to @Alice.
+                text = stripped
         chat_id = getattr(message, "chat_id", "") or ""
         thread_id = self._resolve_inbound_thread_id(message, chat_type=chat_type, message_id=message_id)
         reply_to_message_id = self._resolve_inbound_reply_to(message)
